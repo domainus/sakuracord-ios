@@ -248,6 +248,7 @@ struct ChannelSidebarView: View {
                 guard guildSelection != newSelection else { return }
                 if case let .channel(channelID) = newSelection {
                     AppPerformanceSignposts.beginConversationNavigation(to: channelID)
+                    voiceModel.prefetchChannelHistoryOnTap(channelID)
                 } else {
                     AppPerformanceSignposts.cancelConversationNavigation()
                 }

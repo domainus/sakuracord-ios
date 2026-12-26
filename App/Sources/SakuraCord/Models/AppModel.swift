@@ -830,6 +830,9 @@ final class AppModel {
     @ObservationIgnored var profileCache: [ProfileCacheKey: UserProfile] = [:]
     @ObservationIgnored var channelLoadTask: Task<Void, Never>?
     @ObservationIgnored var bootstrapHistoryPrefetch: BootstrapHistoryPrefetch?
+    @ObservationIgnored var channelPrefetchTasks: [ChannelID: Task<MessagePage, any Error>] = [:]
+    @ObservationIgnored var speculativePrefetchTask: Task<Void, Never>?
+    @ObservationIgnored var speculativePrefetchTimestamps: [Date] = []
     @ObservationIgnored var conversationRefreshJournals:
         [ChannelID: ConversationRefreshJournal] = [:]
     @ObservationIgnored var conversationRefreshJournalRevision: UInt64 = 0

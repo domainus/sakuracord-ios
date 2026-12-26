@@ -24,6 +24,10 @@ private struct DiscordRESTPreparedRequest {
     let sessionGeneration: Int
 }
 
+private struct DetachedDecodeBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 extension DiscordRESTProvider {
     func request<Response: Decodable>(
         _ path: String,
@@ -36,7 +40,46 @@ extension DiscordRESTProvider {
         let (data, response) = try await perform(
             path, method: method, query: query, body: body, headers: headers
         )
-        return try decodedResponse(data, response, method: method, path: path, mapFailure: mapFailure)
+        return try await decodedResponseAsync(
+            data, response, method: method, path: path, mapFailure: mapFailure
+        )
+    }
+
+    /// Offloads larger REST JSON decodes (such as channel message pages) off the
+    /// `DiscordRESTProvider` actor so Gateway events and sibling requests are
+    /// not blocked while decoding.
+    func decodedResponseAsync<Response: Decodable>(
+        _ data: Data,
+        _ response: HTTPURLResponse,
+        method: String,
+        path: String,
+        mapFailure: (_ status: Int, _ discordCode: Int?) -> (any Error)? = { _, _ in nil }
+    ) async throws -> Response {
+        try validateEmptyResponse(data, response, mapFailure: mapFailure)
+        let isHistory = Self.isMessageHistoryRequest(method: method, path: path)
+        let decodeName: StaticString = isHistory ? "MessageHistoryResponseDecode" : "RESTResponseDecode"
+        let decode = discordPerformanceSignposter.beginInterval(
+            decodeName,
+            id: discordPerformanceSignposter.makeSignpostID()
+        )
+        defer {
+            discordPerformanceSignposter.endInterval(decodeName, decode)
+        }
+        do {
+            if isHistory || data.count >= 16_384 {
+                return try await Task.detached(priority: .userInitiated) {
+                    DetachedDecodeBox(value: try JSONDecoder().decode(Response.self, from: data))
+                }.value.value
+            }
+            return try JSONDecoder().decode(Response.self, from: data)
+        } catch {
+            apiDiagnostics.recordClientFailure(error, operation: "rest_response_decode")
+            let route = Self.routeTemplate(method: method, path: path)
+            gatewayLogger.error(
+                "Discord response decoding failed for \(route, privacy: .public): \(String(reflecting: error), privacy: .public)"
+            )
+            throw error
+        }
     }
 
     /// Maps a non-2xx response to its provider error, or decodes the body.

@@ -309,6 +309,13 @@ extension AppModel {
         hasDeferredUnreadPresentationRefresh = false
         bootstrapHistoryPrefetch?.task.cancel()
         bootstrapHistoryPrefetch = nil
+        speculativePrefetchTask?.cancel()
+        speculativePrefetchTask = nil
+        for task in channelPrefetchTasks.values {
+            task.cancel()
+        }
+        channelPrefetchTasks = [:]
+        speculativePrefetchTimestamps = []
         workspaceNavigationOverlay = nil
         lastOpenedChannelIDsByGuild = [:]
         forwardingMessage = nil
@@ -462,6 +469,13 @@ extension AppModel {
     func installSignedOutAccountState() {
         bootstrapHistoryPrefetch?.task.cancel()
         bootstrapHistoryPrefetch = nil
+        speculativePrefetchTask?.cancel()
+        speculativePrefetchTask = nil
+        for task in channelPrefetchTasks.values {
+            task.cancel()
+        }
+        channelPrefetchTasks = [:]
+        speculativePrefetchTimestamps = []
         resetAccountScopedState(for: nil)
         installAccountSession(
             provider: SignedOutChatProvider(),

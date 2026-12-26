@@ -366,8 +366,9 @@ extension AppModel {
             else { return }
             model.composer.restoreDraft(savedDraft, in: .channel, ifUnchangedSince: draftRevision)
         }
-        let hasBootstrapPrefetch = bootstrapHistoryPrefetch?.channelID == channelID
-        if messages.isEmpty, diskCachedChannelIDs.contains(channelID), !hasBootstrapPrefetch {
+        let hasInFlightPrefetch = bootstrapHistoryPrefetch?.channelID == channelID
+            || channelPrefetchTasks[channelID] != nil
+        if messages.isEmpty, diskCachedChannelIDs.contains(channelID), !hasInFlightPrefetch {
             let cached = await presentDiskCachedMessagesIfAvailable(
                 channelID: channelID,
                 generation: generation,
@@ -565,7 +566,179 @@ extension AppModel {
         }
         bootstrapHistoryPrefetch?.task.cancel()
         bootstrapHistoryPrefetch = nil
+        if let inFlight = channelPrefetchTasks.removeValue(forKey: channelID) {
+            return inFlight
+        }
         return makeHistoryRequestTask(channelID: channelID, account: account)
+    }
+
+    /// Starts fetching history for a tapped channel immediately on touch-up
+    /// (before SwiftUI's deferred sidebar selection commits) so the network
+    /// round-trip overlaps with the sidebar-close animation.
+    func prefetchChannelHistoryOnTap(_ channelID: ChannelID) {
+        guard !isEphemeral,
+              !isPresentingCachedLaunchSnapshot,
+              connectionState == .ready,
+              channelID != selectedChannelID,
+              hasMoreCache[channelID] == nil,
+              channelPrefetchTasks[channelID] == nil,
+              let channel = knownRootChannel(channelID),
+              channel.kind != .forum,
+              channel.kind != .voice,
+              conversationAccess(for: channel).isReadable
+        else { return }
+        if let warm = diskWarmMessageCache[channelID],
+           !warm.messages.isEmpty,
+           Date.now.timeIntervalSince(warm.updatedAt) <= 300,
+           warm.messages.last?.id == channel.lastMessageID
+        {
+            return
+        }
+        speculativePrefetchTask?.cancel()
+        speculativePrefetchTask = nil
+        let account = accountSession()
+        let task = makeHistoryRequestTask(channelID: channelID, account: account)
+        channelPrefetchTasks[channelID] = task
+        // Evict stale tap prefetches if another tap superseded them without adopting.
+        if channelPrefetchTasks.count > 4 {
+            for (id, existing) in channelPrefetchTasks where id != channelID {
+                existing.cancel()
+                channelPrefetchTasks[id] = nil
+            }
+        }
+    }
+
+    /// Politely prefetches up to 3 uncached unread or top channels visible in
+    /// the current sidebar so tapping a brand-new channel renders immediately.
+    func prefetchVisibleSidebarChannels() {
+        scheduleSpeculativeChannelPrefetch(
+            for: selectedGuildID,
+            account: accountSession(),
+            initialDelayMilliseconds: 120
+        )
+    }
+
+    func scheduleSpeculativeChannelPrefetch(
+        for guildID: GuildID?,
+        account session: AppModelAccountSession,
+        initialDelayMilliseconds: Int = 300
+    ) {
+        guard !isEphemeral,
+              !runsChatPerformanceBenchmark,
+              !isPresentingCachedLaunchSnapshot,
+              snapshot != nil
+        else { return }
+        speculativePrefetchTask?.cancel()
+        speculativePrefetchTask = startAccountChildTask(account: session) { model, account in
+            do {
+                try await Task.sleep(for: .milliseconds(initialDelayMilliseconds))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  model.isCurrentAccountSession(account),
+                  model.selectedGuildID == guildID,
+                  model.connectionState == .ready
+            else { return }
+
+            let candidates = model.speculativePrefetchCandidates(for: guildID, limit: 3)
+            for channelID in candidates {
+                guard !Task.isCancelled,
+                      model.isCurrentAccountSession(account),
+                      model.selectedGuildID == guildID,
+                      model.connectionState == .ready,
+                      model.hasMoreCache[channelID] == nil,
+                      model.selectedChannelID != channelID
+                else { break }
+
+                // Enforce a polite rolling budget (max 10 speculative prefetches / 60s).
+                let cutoff = Date.now.addingTimeInterval(-60)
+                model.speculativePrefetchTimestamps.removeAll { $0 < cutoff }
+                guard model.speculativePrefetchTimestamps.count < 10 else { break }
+                model.speculativePrefetchTimestamps.append(.now)
+
+                let task: Task<MessagePage, any Error>
+                if let existing = model.channelPrefetchTasks[channelID] {
+                    task = existing
+                } else {
+                    task = model.makeHistoryRequestTask(channelID: channelID, account: account)
+                    model.channelPrefetchTasks[channelID] = task
+                }
+                if let page = try? await task.value {
+                    model.channelPrefetchTasks.removeValue(forKey: channelID)
+                    guard !Task.isCancelled,
+                          model.isCurrentAccountSession(account),
+                          model.selectedChannelID != channelID,
+                          model.hasMoreCache[channelID] == nil
+                    else { continue }
+                    model.storeCachedMessages(page.messages, for: channelID)
+                    model.hasMoreCache[channelID] = page.hasMoreBefore
+                    let rows = MessageGrouping.updating(
+                        existing: [],
+                        oldMessages: [],
+                        newMessages: page.messages
+                    )
+                    model.storeCachedMessageRows(rows, for: channelID)
+                    model.saveCachedChannelMessages(
+                        page.messages,
+                        hasMoreBefore: page.hasMoreBefore,
+                        for: channelID,
+                        in: account
+                    )
+                } else {
+                    model.channelPrefetchTasks.removeValue(forKey: channelID)
+                }
+
+                do {
+                    try await Task.sleep(for: .milliseconds(350))
+                } catch {
+                    break
+                }
+            }
+        }
+    }
+
+    private func speculativePrefetchCandidates(
+        for guildID: GuildID?,
+        limit: Int
+    ) -> [ChannelID] {
+        let channels = (snapshot?.channels ?? visibleChannels).filter { channel in
+            let matchesGuild = guildID == nil ? channel.guildID == nil : channel.guildID == guildID
+            guard matchesGuild,
+                  channel.id != selectedChannelID,
+                  channel.kind != .forum,
+                  channel.kind != .voice,
+                  hasMoreCache[channel.id] == nil,
+                  messageCache[channel.id] == nil,
+                  conversationAccess(for: channel).isReadable
+            else { return false }
+            if let warm = diskWarmMessageCache[channel.id],
+               !warm.messages.isEmpty,
+               Date.now.timeIntervalSince(warm.updatedAt) <= 300,
+               warm.messages.last?.id == channel.lastMessageID
+            {
+                return false
+            }
+            return true
+        }
+        var unread: [(Channel, Int)] = []
+        var others: [Channel] = []
+        for channel in channels {
+            let isUnread = readState.unread(channelID: channel.id)
+            let mentions = readState.mentions(channelID: channel.id)
+            if isUnread || mentions > 0 {
+                unread.append((channel, mentions))
+            } else if !diskCachedChannelIDs.contains(channel.id) {
+                others.append(channel)
+            }
+        }
+        unread.sort { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+            return lhs.0.position < rhs.0.position
+        }
+        others.sort { $0.position < $1.position }
+        let ordered = unread.map(\.0.id) + others.map(\.id)
+        return Array(ordered.prefix(limit))
     }
 
     func makeHistoryRequestTask(

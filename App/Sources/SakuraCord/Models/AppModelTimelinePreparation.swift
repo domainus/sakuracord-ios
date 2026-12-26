@@ -58,23 +58,34 @@ extension AppModel {
     ) async -> [MessageRowPresentation] {
         guard !Task.isCancelled else { return [] }
         let sessionGeneration = accountSessionGeneration
-        let rows = await AppPerformanceSignposts.measure(
-            "TimelineRowGrouping"
-        ) {
-            let worker = Task.detached(priority: priority) {
-                await MessageGrouping.rowsCooperatively(for: messages, checkpoint: groupingCheckpoint)
+        let isSmallColdPage = groupingCheckpoint == nil && prewarmingCheckpoint == nil && messages.count <= 35
+        let rows: [MessageRowPresentation]
+        if isSmallColdPage {
+            rows = AppPerformanceSignposts.measureSync("TimelineRowGrouping") {
+                MessageGrouping.updating(existing: [], oldMessages: [], newMessages: messages)
             }
-            return await withTaskCancellationHandler {
-                await worker.value
-            } onCancel: {
-                worker.cancel()
+        } else {
+            rows = await AppPerformanceSignposts.measure(
+                "TimelineRowGrouping"
+            ) {
+                let worker = Task.detached(priority: priority) {
+                    await MessageGrouping.rowsCooperatively(for: messages, checkpoint: groupingCheckpoint)
+                }
+                return await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
             }
         }
         var preparations: [NativeTimelineTextPresentation.Preparation] = []
+        preparations.reserveCapacity(rows.count)
         var replyPreparations: [String] = []
-        // Resolving a cold page's mentions and replies leaves room for input
-        // and drawing.
+        // Resolving a large page's mentions and replies slices main-actor time
+        // to leave room for input and drawing; small initial pages (<= 35 rows)
+        // finish in ~1-2 ms without adding Task.sleep frame delays before paint.
         var slice = MainActorTimeSlice()
+        let baseFontSize = InterfaceScale.fontSize(InterfaceTypographyMetrics.messageTextSize)
         for row in rows {
             guard !Task.isCancelled, accountSessionGeneration == sessionGeneration else { return [] }
             if let preparation = NativeTimelineTextPresentation.preparation(
@@ -83,7 +94,7 @@ extension AppModel {
                 source: self,
                 baseFontSize: row.message.type.hasGeneratedContent
                     ? row.textPlan.baseFontSize
-                    : InterfaceScale.fontSize(InterfaceTypographyMetrics.messageTextSize)
+                    : baseFontSize
             ) {
                 preparations.append(preparation)
             }
@@ -94,17 +105,16 @@ extension AppModel {
                ) {
                 replyPreparations.append(preparation)
             }
-            guard await slice.pauseIfNeeded() else { return [] }
+            if !isSmallColdPage {
+                guard await slice.pauseIfNeeded() else { return [] }
+            }
         }
         guard !Task.isCancelled, accountSessionGeneration == sessionGeneration else { return [] }
         // The native timeline initially measures every row to establish scroll
-        // geometry. Keep its text warm rather than shifting cold CoreText work
-        // into that synchronous first layout.
+        // geometry. Keep the visible newest tail warm before first paint and
+        // finish older rows immediately in the background.
         guard !preparations.isEmpty || !replyPreparations.isEmpty else { return rows }
-        // Prewarm the newest visible tail synchronously for immediate first paint,
-        // and prewarm older rows in the page in the background unless a caller
-        // explicitly supplied a deterministic test checkpoint.
-        let synchronousTailCount = 12
+        let synchronousTailCount = 6
         let immediatePreparations: [NativeTimelineTextPresentation.Preparation]
         let deferredPreparations: [NativeTimelineTextPresentation.Preparation]
         if prewarmingCheckpoint == nil, preparations.count > synchronousTailCount {
