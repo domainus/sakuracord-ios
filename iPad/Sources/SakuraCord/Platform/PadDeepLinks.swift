@@ -43,6 +43,7 @@ final class PadDeepLinks {
         pending = nil
         switch destination {
         case let .conversation(link):
+            model.dismissInbox()
             Self.closeSheets()
             Task { await model.navigate(from: link) }
         case .mentions:
