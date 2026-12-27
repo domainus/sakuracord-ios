@@ -135,6 +135,7 @@ extension SakuraCordNotificationCenterDelegate: UNUserNotificationCenterDelegate
 
 /// A window of its own: each has a model, so windows can show different conversations.
 private struct PadWindowRoot: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let primary: AppModel
     let appDelegate: AppDelegate
     @Environment(\.scenePhase) private var scenePhase
@@ -183,6 +184,10 @@ private struct PadWindowRoot: View {
                 .task(id: model.sessionState) {
                     guard model.sessionState == .workspace else { return }
                     _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound])
+                }
+                .onChange(of: dynamicTypeSize) {
+                    InterfaceTypographyMetrics.updateMessageTextSize(model.appearanceSettings.messageTextSize)
+                    model.invalidateTimelinePresentation()
                 }
                 .modifier(PadConnection(model: model))
                 .modifier(PadLinkFollower(model: model))

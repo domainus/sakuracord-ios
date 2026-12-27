@@ -19,9 +19,23 @@ nonisolated enum PadSettings {
 
 /// The sections a Mac shows in the window toolbar, which has no room for them on a phone.
 struct PadFriendsSections: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let model: AppModel
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            if !dynamicTypeSize.isAccessibilitySize {
+                sections.pickerStyle(.segmented).fixedSize(horizontal: true, vertical: false)
+            }
+            sections.pickerStyle(.menu).buttonStyle(.bordered).controlSize(.large)
+        }
+        .labelsHidden()
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    private var sections: some View {
         Group {
             if model.isMessageRequestsPresented {
                 let spam = model.messageRequestChannels.count { $0.messageRequest == .spam }
@@ -45,10 +59,5 @@ struct PadFriendsSections: View {
                 }
             }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(maxWidth: 520)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
     }
 }

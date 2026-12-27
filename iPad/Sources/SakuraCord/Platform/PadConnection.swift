@@ -7,6 +7,7 @@ import UIKit
 /// connection is down: a phone hides the account control that shows it on a Mac.
 struct PadConnection: ViewModifier {
     let model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isOffline = false
     @State private var isShown = false
 
@@ -26,10 +27,10 @@ struct PadConnection: ViewModifier {
                     .glassEffect(.regular, in: .capsule)
                     .padding(.top, 60)
                     .allowsHitTesting(false)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(.snappy, value: isShown)
+            .animation(reduceMotion ? .easeOut(duration: 0.15) : .snappy, value: isShown)
             .task(id: isLost) {
                 // Most losses last a moment and need no mention.
                 if isLost { try? await Task.sleep(for: .seconds(2)) }
